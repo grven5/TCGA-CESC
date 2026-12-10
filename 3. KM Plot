@@ -1,0 +1,161 @@
+library(survival)
+library(survminer)
+library(ggplot2)
+library(patchwork)   # install.packages("patchwork") jika belum ada
+
+# Prasyarat: tcga_cesc (hasil preprocessing: patient_id, time, status, kolom *_expr)
+stopifnot(exists("tcga_cesc"))
+
+# ── PENGATURAN ────────────────────────────────────────────────
+genes <- c("AKT1", "EGFR", "CDK1", "CHEK1", "CCNA2")
+
+tampil_risk_table <- TRUE
+fs      <- 13      # ukuran font dasar (naikkan/turunkan sesuai selera)
+lebar   <- 13      # inci
+tinggi  <- 11      # inci (kalau tampil_risk_table = FALSE, pakai sekitar 8)
+
+# ── LOKASI OUTPUT ─────────────────────────────────────────────
+if (!exists("downloads_path")) {
+  downloads_path <- file.path(Sys.getenv("USERPROFILE"), "Downloads")
+  if (!dir.exists(downloads_path)) {
+    downloads_path <- file.path(Sys.getenv("HOME"), "Downloads")
+  }
+}
+
+# ── DATA: tcga_cesc sudah per pasien (patient_id, time, status, *_expr) ──
+tcga_data <- as.data.frame(tcga_cesc)
+
+if (is.character(tcga_data$status) || is.factor(tcga_data$status)) {
+  s <- tolower(as.character(tcga_data$status))
+  tcga_data$status <- ifelse(s %in% c("dead", "deceased", "1"), 1,
+                      ifelse(s %in% c("alive", "living", "0"), 0, NA))
+}
+
+# kolom pasien: patient_id (cadangan: 12 karakter pertama sample_id)
+if (!"patient_id" %in% names(tcga_data)) {
+  tcga_data$patient_id <- substr(tcga_data$sample_id, 1, 12)
+}
+
+surv_base <- tcga_data[!duplicated(tcga_data$patient_id), ]
+surv_base <- surv_base[!is.na(surv_base$time) & surv_base$time > 0 &
+                       !is.na(surv_base$status), ]
+
+cat("Jumlah pasien:", nrow(surv_base), "| Event:", sum(surv_base$status), "\n\n")
+
+# kolom ekspresi tiap gen = "<GEN>_expr"
+kol_gen   <- setNames(paste0(genes, "_expr"), genes)
+genes_ada <- genes[kol_gen %in% names(surv_base)]
+hilang    <- setdiff(genes, genes_ada)
+if (length(hilang) > 0) cat("⚠️ Gen tidak ada di tcga_cesc:", paste(hilang, collapse = ", "), "\n")
+if (length(genes_ada) == 0) stop("Tidak ada kolom *_expr di tcga_cesc. Jalankan ulang preprocessing.")
+
+# ── FUNGSI: DATA + FIT KM PER GEN (median split) ──────────────
+siapkan_km <- function(g) {
+  kol <- kol_gen[[g]]
+  d <- surv_base[!is.na(surv_base[[kol]]), ]
+  d$group <- factor(ifelse(d[[kol]] > median(d[[kol]]), "High", "Low"),
+                    levels = c("Low", "High"))
+  fit   <- survfit(Surv(time, status) ~ group, data = d)
+  p_val <- surv_pvalue(fit, data = d)$pval
+  list(d = d, fit = fit, p = p_val)
+}
+
+# ── LANGKAH 1: HITUNG SEMUA P-VALUE LOG-RANK ──────────────────
+km_obj <- setNames(lapply(genes_ada, siapkan_km), genes_ada)
+p_raw  <- sapply(km_obj, function(x) x$p)
+
+# ── LANGKAH 2: KOREKSI MULTIPLE TESTING ───────────────────────
+p_BH   <- p.adjust(p_raw, method = "BH")
+p_Bonf <- p.adjust(p_raw, method = "bonferroni")
+
+tabel_km <- data.frame(
+  Gen          = genes_ada,
+  n            = sapply(km_obj, function(x) nrow(x$d)),
+  Event        = sapply(km_obj, function(x) sum(x$d$status)),
+  p_logrank    = signif(p_raw, 3),
+  p_BH         = signif(p_BH, 3),
+  p_Bonferroni = signif(p_Bonf, 3),
+  row.names = NULL
+)
+cat("Jumlah uji yang dikoreksi:", length(p_raw), "\n")
+print(tabel_km)
+cat("\n")
+
+# ── FUNGSI PLOT KM PER GEN (menampilkan p mentah + p BH) ──────
+make_km <- function(g) {
+  obj   <- km_obj[[g]]
+  d     <- obj$d
+  fit   <- obj$fit
+  p_txt <- paste0("p = ", format(p_raw[[g]], scientific = TRUE, digits = 3),
+                  "\nadj. p (BH) = ", format(p_BH[[g]], scientific = TRUE, digits = 3))
+
+  p <- ggsurvplot(
+    fit, data = d,
+    pval = p_txt,
+    pval.size = fs * 0.36,
+    risk.table = tampil_risk_table,
+    risk.table.col = "strata",
+    risk.table.fontsize = fs * 0.32,
+    risk.table.y.text = FALSE,
+    palette = c("#2E9FDF", "#E74C3C"),
+    title = paste0("TCGA-CESC: ", g),
+    xlab = "Time (days)",
+    ylab = "Overall Survival Probability",
+    legend = "top",
+    legend.title = paste0(g, " Expression"),
+    legend.labs = c("Low", "High"),
+    font.x = c(fs, "plain"),
+    font.y = c(fs, "plain"),
+    font.tickslab = c(fs - 1, "plain"),
+    font.legend = c(fs - 1, "plain"),
+    conf.int = FALSE,
+    censor.size = 3,
+    size = 1,
+    ggtheme = theme_classic(base_size = fs) +
+      theme(plot.title = element_text(hjust = 0.5, face = "bold", size = fs + 2),
+            legend.position = "top",
+            legend.title = element_text(size = fs - 1),
+            legend.text  = element_text(size = fs - 1)),
+    tables.theme = theme_classic(base_size = fs - 1)
+  )
+
+  if (tampil_risk_table) {
+    # buang legend ganda dan tulisan "Number at risk" di tabel
+    p$table <- p$table +
+      theme(legend.position = "none") +
+      ggtitle(NULL) +
+      theme(axis.title.x = element_text(size = fs - 1),
+            axis.title.y = element_text(size = fs - 1),
+            axis.text.x  = element_text(size = fs - 2))
+    p$plot / p$table + plot_layout(heights = c(3, 1))
+  } else {
+    p$plot
+  }
+}
+
+# ── 5 PLOT DIGABUNG: 2 baris x 3 kolom ────────────────────────
+plot_list <- lapply(genes_ada, make_km)
+
+p_all <- wrap_plots(plot_list, ncol = 3, nrow = 2) +
+  plot_annotation(
+    title = "Kaplan-Meier Overall Survival - TCGA-CESC",
+    caption = "Log-rank test (median split); adj. p, Benjamini-Hochberg FDR across 5 genes",
+    theme = theme(plot.title   = element_text(size = fs + 5, face = "bold", hjust = 0.5),
+                  plot.caption = element_text(size = fs - 3, hjust = 0))
+  )
+
+# ── TAMPILKAN DI JENDELA BARU ─────────────────────────────────
+dev.new(width = lebar, height = tinggi, noRStudioGD = TRUE)
+print(p_all)
+
+# ── SIMPAN ────────────────────────────────────────────────────
+out_file <- file.path(downloads_path, "1_KM_TCGA_CESC_5gen_1layar.png")
+png(out_file, width = lebar, height = tinggi, units = "in", res = 300)
+print(p_all)
+dev.off()
+
+write.csv(tabel_km, file.path(downloads_path, "Statistik_KM_5gen_TCGA_CESC.csv"),
+          row.names = FALSE)
+
+cat("\nGambar disimpan di:", out_file, "\n")
+cat("Tabel statistik disimpan di:", file.path(downloads_path, "Statistik_KM_5gen_TCGA_CESC.csv"), "\n")
