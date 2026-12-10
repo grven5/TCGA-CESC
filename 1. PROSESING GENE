@@ -1,0 +1,174 @@
+# ============================================================
+# 3.3 PREPROCESSING & EKSTRAKSI GEN — TCGA-CESC
+# ============================================================
+
+library(SummarizedExperiment)
+library(dplyr)
+library(org.Hs.eg.db)
+library(AnnotationDbi)
+
+# Prasyarat: cesc_raw (SummarizedExperiment hasil GDCprepare TCGA-CESC)
+# dan downloads_path sudah ada di environment.
+stopifnot(exists("cesc_raw"), exists("downloads_path"))
+
+# ── EKSPRESI & KLINIS ─────────────────────────────────────────
+expr_matrix <- assay(cesc_raw)
+clinical    <- as.data.frame(colData(cesc_raw))
+rownames(clinical) <- colnames(expr_matrix)
+
+cat("Dimensi expr_matrix:", nrow(expr_matrix), "x", ncol(expr_matrix), "\n")
+cat("Dimensi clinical   :", nrow(clinical), "x", ncol(clinical), "\n\n")
+
+# ── DIAGNOSTIK KOLOM KLINIS ──────────────────────────────────
+cat("Kolom klinis terkait survival/usia/stage:\n")
+print(grep("days|vital|survival|age|gender|stage|status",
+           colnames(clinical), value = TRUE, ignore.case = TRUE))
+cat("\n")
+
+# Fungsi: ambil kolom pertama yang ada dari daftar kandidat nama.
+# Jika tidak ada satu pun, kembalikan NA sepanjang jumlah sampel.
+get_col <- function(df, candidates, label) {
+  hit <- candidates[candidates %in% colnames(df)]
+  if (length(hit) == 0) {
+    warning(sprintf("Kolom '%s' tidak ditemukan (dicoba: %s). Diisi NA.",
+                    label, paste(candidates, collapse = ", ")))
+    return(rep(NA, nrow(df)))
+  }
+  cat(sprintf("%-14s <- kolom '%s'\n", label, hit[1]))
+  df[[hit[1]]]
+}
+
+days_to_death  <- get_col(clinical,
+                          c("days_to_death", "paper_days_to_death"),
+                          "days_to_death")
+days_to_fu     <- get_col(clinical,
+                          c("days_to_last_follow_up", "days_to_last_followup",
+                            "paper_days_to_last_followup"),
+                          "days_to_fu")
+vital_status   <- get_col(clinical,
+                          c("vital_status", "paper_vital_status"),
+                          "vital_status")
+age_col        <- get_col(clinical,
+                          c("age_at_index", "age_at_diagnosis", "paper_age_at_initial_pathologic_diagnosis"),
+                          "age")
+gender_col     <- get_col(clinical, c("gender", "paper_gender"), "gender")
+stage_col      <- get_col(clinical,
+                          c("ajcc_pathologic_stage", "paper_pathologic_stage",
+                            "figo_stage", "paper_clinical_stage"),
+                          "stage")
+
+# usia kadang dalam hari (age_at_diagnosis) -> ubah ke tahun
+if (all(is.na(age_col)) == FALSE && median(as.numeric(age_col), na.rm = TRUE) > 200) {
+  age_col <- round(as.numeric(age_col) / 365.25, 1)
+}
+
+# Survival wajib ada: hentikan dengan pesan jelas jika kosong
+if (all(is.na(vital_status)) || (all(is.na(days_to_death)) && all(is.na(days_to_fu)))) {
+  stop(paste("Data survival (vital_status / days_to_death / days_to_last_follow_up)",
+             "tidak ada di colData. Kirim output 'Kolom klinis terkait survival' di atas,",
+             "atau ambil klinis dengan TCGAbiolinks::GDCquery_clinic('TCGA-CESC', 'clinical')."))
+}
+
+# ============================================================
+# ── INPUT NAMA GEN ───────────────────────────────────────────
+# ============================================================
+gene_targets <- c("AKT1", "EGFR", "CDK1", "CHEK1", "CCNA2")   # <-- GANTI DI SINI
+
+# ============================================================
+# ── EKSTRAK EKSPRESI GEN TARGET ──────────────────────────────
+# ============================================================
+rn_clean <- sub("\\..*$", "", rownames(expr_matrix))   # buang versi .15 dst
+
+# Peta Ensembl ID (cadangan jika rowData tidak punya gene_name)
+ens_map <- mapIds(org.Hs.eg.db, keys = gene_targets, column = "ENSEMBL",
+                  keytype = "SYMBOL", multiVals = "first")
+
+has_gene_name <- "gene_name" %in% colnames(rowData(cesc_raw))
+cat("\n=== MENCARI GEN TARGET ===\n")
+cat("Contoh rownames:", paste(head(rownames(expr_matrix), 3), collapse = ", "), "\n")
+cat("rowData$gene_name tersedia:", has_gene_name, "\n\n")
+
+expr_list <- list()
+for (g in gene_targets) {
+  idx <- integer(0)
+
+  # 1) via gene_name di rowData
+  if (has_gene_name) idx <- which(rowData(cesc_raw)$gene_name == g)
+
+  # 2) via Ensembl ID
+  if (length(idx) == 0 && !is.na(ens_map[g])) idx <- which(rn_clean == ens_map[g])
+
+  # 3) via rownames = symbol
+  if (length(idx) == 0) idx <- which(rownames(expr_matrix) == g)
+
+  if (length(idx) == 0) {
+    warning(paste("Gen", g, "TIDAK ditemukan, dilewati."))
+    next
+  }
+
+  # jika ada lebih dari satu baris, ambil yang rata-rata ekspresinya tertinggi
+  if (length(idx) > 1) idx <- idx[which.max(rowMeans(expr_matrix[idx, , drop = FALSE]))]
+
+  expr_list[[g]] <- log2(as.numeric(expr_matrix[idx, ]) + 1)
+  cat(sprintf("%-6s -> baris %d | %s | range %.2f - %.2f\n",
+              g, idx, rownames(expr_matrix)[idx],
+              min(expr_list[[g]]), max(expr_list[[g]])))
+}
+
+if (length(expr_list) == 0) stop("Tidak ada gen yang ditemukan. Cek rownames(expr_matrix).")
+
+# ============================================================
+# ── DATAFRAME SURVIVAL ───────────────────────────────────────
+# ============================================================
+tcga_cesc <- data.frame(
+  sample_id = colnames(expr_matrix),
+  time      = ifelse(is.na(days_to_death), days_to_fu, days_to_death),
+  status    = ifelse(tolower(as.character(vital_status)) == "dead", 1, 0),
+  age       = age_col,
+  gender    = gender_col,
+  stage     = stage_col,
+  stringsAsFactors = FALSE
+)
+
+# Tambahkan kolom ekspresi tiap gen (urutan sudah sama dengan colnames)
+for (g in names(expr_list)) {
+  tcga_cesc[[paste0(g, "_expr")]] <- expr_list[[g]]
+}
+
+# ── FILTER: tumor primer (kode 01), satu sampel per pasien ───
+# dplyr:: dipanggil eksplisit agar tidak bentrok dengan
+# AnnotationDbi::select() dari org.Hs.eg.db
+sample_type <- substr(tcga_cesc$sample_id, 14, 15)
+tcga_cesc <- tcga_cesc %>%
+  dplyr::mutate(sample_type = sample_type,
+                patient_id  = substr(sample_id, 1, 12)) %>%
+  dplyr::filter(sample_type == "01",
+                !is.na(time), time > 0,
+                !is.na(status)) %>%
+  dplyr::distinct(patient_id, .keep_all = TRUE) %>%
+  dplyr::select(-sample_type)
+
+cat("\nTCGA CESC siap! Jumlah sampel:", nrow(tcga_cesc), "\n")
+
+# ── VERIFIKASI KOLOM ─────────────────────────────────────────
+expr_cols <- paste0(names(expr_list), "_expr")
+cat("Kolom ekspresi:", paste(expr_cols, collapse = ", "), "\n")
+print(colSums(is.na(tcga_cesc[, expr_cols, drop = FALSE])))
+print(summary(tcga_cesc[, expr_cols, drop = FALSE]))
+print(table(tcga_cesc$status))
+
+# ── FILTER EXPR_MATRIX SESUAI SAMPEL VALID ───────────────────
+sampel_valid  <- tcga_cesc$sample_id
+expr_filtered <- expr_matrix[, match(sampel_valid, colnames(expr_matrix))]
+
+cat("expr_filtered:", nrow(expr_filtered), "x", ncol(expr_filtered), "\n")
+
+# ── SIMPAN ───────────────────────────────────────────────────
+saveRDS(tcga_cesc,     file.path(downloads_path, "tcga_cesc.rds"))
+saveRDS(expr_matrix,   file.path(downloads_path, "expr_matrix.rds"))
+saveRDS(expr_filtered, file.path(downloads_path, "expr_filtered.rds"))
+
+cat("\n====== PREPROCESSING SELESAI ======\n")
+cat("Gen berhasil diekstrak:", paste(names(expr_list), collapse = ", "), "\n")
+cat("Sampel                :", nrow(tcga_cesc), "\n")
+cat("Semua objek tersimpan di:", downloads_path, "\n")
