@@ -1,0 +1,295 @@
+library(ggplot2)
+library(ggpubr)
+library(org.Hs.eg.db)
+library(openxlsx)   # install.packages("openxlsx") jika belum ada
+
+# Prasyarat: cesc_raw dan expr_matrix (SEMUA sampel, belum difilter)
+# sudah ada di environment.
+stopifnot(exists("cesc_raw"), exists("expr_matrix"))
+
+# ── GEN TARGET ────────────────────────────────────────────────
+gene_targets <- c("AKT1", "EGFR", "CDK1", "CHEK1", "CCNA2")
+
+# ── DATA: bangun dari cesc_raw + expr_matrix ──────────────────
+meta <- as.data.frame(SummarizedExperiment::colData(cesc_raw))
+ids  <- colnames(expr_matrix)
+
+idx <- match(ids, rownames(meta))
+if (all(is.na(idx)) && "barcode" %in% names(meta)) idx <- match(ids, meta$barcode)
+if (all(is.na(idx))) stop("colnames(expr_matrix) tidak cocok dengan colData(cesc_raw)")
+sample_type <- as.character(meta$sample_type[idx])
+
+cat("Sample type di data:\n")
+print(table(sample_type, useNA = "ifany"))
+
+gi <- as.data.frame(SummarizedExperiment::rowData(cesc_raw))
+rn_clean <- sub("\\..*$", "", rownames(expr_matrix))
+ens_map <- AnnotationDbi::mapIds(org.Hs.eg.db, keys = gene_targets,
+                                 column = "ENSEMBL", keytype = "SYMBOL",
+                                 multiVals = "first")
+
+cari_baris <- function(gen) {
+  baris <- NULL
+  # 1) via gene_name di rowData
+  if (all(c("gene_id", "gene_name") %in% names(gi))) {
+    cand <- intersect(gi$gene_id[which(gi$gene_name == gen)], rownames(expr_matrix))
+    if (length(cand) > 0) baris <- cand[1]
+  }
+  # 2) via Ensembl ID tanpa versi
+  if (is.null(baris) && !is.na(ens_map[gen])) {
+    hit <- which(rn_clean == ens_map[gen])
+    if (length(hit) > 0) baris <- rownames(expr_matrix)[hit[1]]
+  }
+  # 3) rownames = symbol
+  if (is.null(baris) && gen %in% rownames(expr_matrix)) baris <- gen
+  baris
+}
+
+baris_gen  <- sapply(gene_targets, cari_baris)
+gen_hilang <- gene_targets[vapply(baris_gen, is.null, logical(1))]
+if (length(gen_hilang) > 0) {
+  cat("⚠️ Gen tidak ditemukan, dilewati:", paste(gen_hilang, collapse = ", "), "\n")
+}
+gen_ada   <- setdiff(gene_targets, gen_hilang)
+baris_gen <- unlist(baris_gen[gen_ada])
+if (length(gen_ada) == 0) stop("Tidak ada gen yang ditemukan di expr_matrix")
+
+# nilai asli (sebelum transformasi) disimpan untuk sheet Excel
+mat_asli <- t(as.matrix(expr_matrix[baris_gen, , drop = FALSE]))
+colnames(mat_asli) <- gen_ada
+mat <- mat_asli
+
+maks <- max(mat, na.rm = TRUE)
+cat("Nilai maksimum semua gen sebelum transformasi:", maks, "\n")
+if (maks > 50) {
+  mat <- log2(mat + 1)
+  cat("→ dilakukan log2(x+1)\n")
+} else {
+  cat("→ data dianggap sudah dalam skala log, tidak ditransformasi\n")
+}
+
+tcga_all <- data.frame(sample_id = ids, sample_type = sample_type,
+                       stringsAsFactors = FALSE)
+tcga_all <- cbind(tcga_all, as.data.frame(mat))
+asli_all <- cbind(data.frame(sample_id = ids, sample_type = sample_type,
+                             stringsAsFactors = FALSE),
+                  as.data.frame(mat_asli))
+
+tcga_all$group_expr <- ifelse(tcga_all$sample_type == "Primary Tumor", "Tumor",
+                       ifelse(tcga_all$sample_type == "Solid Tissue Normal", "Normal", NA))
+keep <- !is.na(tcga_all$group_expr)
+tcga_all <- tcga_all[keep, ]
+asli_all <- asli_all[keep, ]
+tcga_all$group_expr <- factor(tcga_all$group_expr, levels = c("Normal", "Tumor"))
+
+n_table <- table(tcga_all$group_expr)
+cat("Normal:", n_table["Normal"], "| Tumor:", n_table["Tumor"], "\n")
+if (n_table["Normal"] == 0) stop("Tidak ada sampel Normal. Cek tabel sample_type di atas.")
+
+# ── UBAH KE FORMAT PANJANG (semua gen dalam 1 tabel) ──────────
+data_long <- do.call(rbind, lapply(gen_ada, function(g) {
+  data.frame(gene = g,
+             expr = tcga_all[[g]],
+             group_expr = tcga_all$group_expr,
+             stringsAsFactors = FALSE)
+}))
+data_long <- data_long[!is.na(data_long$expr), ]
+data_long$gene <- factor(data_long$gene, levels = gen_ada)
+
+# ── TABEL STATISTIK PER GEN + KOREKSI MULTIPLE TESTING ────────
+tabel_stat <- do.call(rbind, lapply(gen_ada, function(g) {
+  v_n <- tcga_all[[g]][tcga_all$group_expr == "Normal"]
+  v_t <- tcga_all[[g]][tcga_all$group_expr == "Tumor"]
+  p <- tryCatch(wilcox.test(v_t, v_n)$p.value, error = function(e) NA_real_)
+  data.frame(Gen = g,
+             Mean_Normal    = mean(v_n, na.rm = TRUE),
+             Median_Normal  = median(v_n, na.rm = TRUE),
+             Mean_Tumor     = mean(v_t, na.rm = TRUE),
+             Median_Tumor   = median(v_t, na.rm = TRUE),
+             Selisih_Median = median(v_t, na.rm = TRUE) - median(v_n, na.rm = TRUE),
+             p_raw = p,
+             n_Normal = sum(!is.na(v_n)),
+             n_Tumor  = sum(!is.na(v_t)),
+             stringsAsFactors = FALSE)
+}))
+
+n_uji <- sum(!is.na(tabel_stat$p_raw))
+cat("\nJumlah uji hipotesis yang dikoreksi:", n_uji, "\n")
+
+# Benjamini-Hochberg (FDR) = koreksi utama; Bonferroni = pembanding konservatif
+tabel_stat$p_BH         <- p.adjust(tabel_stat$p_raw, method = "BH")
+tabel_stat$p_Bonferroni <- p.adjust(tabel_stat$p_raw, method = "bonferroni")
+
+bintang <- function(p) {
+  ifelse(is.na(p), "NA",
+  ifelse(p < 0.0001, "****",
+  ifelse(p < 0.001,  "***",
+  ifelse(p < 0.01,   "**",
+  ifelse(p < 0.05,   "*", "ns")))))
+}
+tabel_stat$Signif_BH <- bintang(tabel_stat$p_BH)
+
+# urutan kolom: mean + median, selisih, p-value, koreksi, bintang, n
+tabel_stat <- tabel_stat[, c("Gen",
+                             "Mean_Normal", "Median_Normal",
+                             "Mean_Tumor", "Median_Tumor",
+                             "Selisih_Median",
+                             "p_raw", "p_BH", "p_Bonferroni", "Signif_BH",
+                             "n_Normal", "n_Tumor")]
+
+# versi dibulatkan untuk tampilan di konsol
+tabel_out <- tabel_stat
+kol_angka <- c("Mean_Normal", "Median_Normal", "Mean_Tumor", "Median_Tumor", "Selisih_Median")
+tabel_out[, kol_angka] <- round(tabel_out[, kol_angka], 3)
+tabel_out[, c("p_raw", "p_BH", "p_Bonferroni")] <-
+  signif(tabel_out[, c("p_raw", "p_BH", "p_Bonferroni")], 3)
+print(tabel_out)
+
+# ── ANOTASI: BRAKET + LABEL SEJAJAR (satu ketinggian) ─────────
+rentang  <- diff(range(data_long$expr, na.rm = TRUE))
+y_braket <- max(data_long$expr, na.rm = TRUE) + 0.04 * rentang
+tinggi_kaki <- 0.02 * rentang
+
+ann <- data.frame(gene = factor(gen_ada, levels = gen_ada),
+                  xpos = seq_along(gen_ada),
+                  stringsAsFactors = FALSE)
+ann$label <- tabel_stat$Signif_BH[match(ann$gene, tabel_stat$Gen)]
+ann$x1 <- ann$xpos - 0.2
+ann$x2 <- ann$xpos + 0.2
+ann$y  <- y_braket
+ann$y_label <- y_braket + 0.005 * rentang
+ann$vj <- ifelse(ann$label == "ns", 0, 0.65)
+
+# ── BOXPLOT GABUNGAN ──────────────────────────────────────────
+warna <- c("Normal" = "#3D84D6", "Tumor" = "#F08C00")
+
+p_multi <- ggplot(data_long, aes(x = gene, y = expr, fill = group_expr)) +
+  geom_boxplot(width = 0.7, outlier.shape = NA, colour = "black",
+               linewidth = 0.4, alpha = 0.5,
+               position = position_dodge(width = 0.8)) +
+  geom_point(aes(colour = group_expr), alpha = 0.5, size = 0.8,
+             position = position_jitterdodge(jitter.width = 0.15, dodge.width = 0.8)) +
+  geom_segment(data = ann, aes(x = x1, xend = x2, y = y, yend = y),
+               inherit.aes = FALSE, linewidth = 0.5, colour = "black") +
+  geom_segment(data = ann, aes(x = x1, xend = x1, y = y, yend = y - tinggi_kaki),
+               inherit.aes = FALSE, linewidth = 0.5, colour = "black") +
+  geom_segment(data = ann, aes(x = x2, xend = x2, y = y, yend = y - tinggi_kaki),
+               inherit.aes = FALSE, linewidth = 0.5, colour = "black") +
+  geom_text(data = ann, aes(x = xpos, y = y_label, label = label, vjust = vj),
+            inherit.aes = FALSE, size = 4.5, colour = "black") +
+  scale_y_continuous(expand = expansion(mult = c(0.02, 0.12))) +
+  scale_fill_manual(values = warna,
+                    name = "Group",
+                    labels = c(paste0("Normal (n=", n_table["Normal"], ")"),
+                               paste0("Tumor (n=", n_table["Tumor"], ")"))) +
+  scale_colour_manual(values = warna, guide = "none") +
+  labs(title = "TCGA-CESC",
+       x = "", y = "Expression Level (log2 TPM+1)",
+       caption = "Wilcoxon rank-sum test, Benjamini-Hochberg adjusted p-value (FDR); ns, not significant") +
+  theme_classic() +
+  theme(
+    panel.border    = element_rect(color = "black", fill = NA, linewidth = 0.5),
+    axis.line       = element_blank(),
+    plot.title      = element_text(hjust = 0.5, face = "plain", size = 11, colour = "black"),
+    axis.text.x     = element_text(face = "plain", size = 11, colour = "black"),
+    axis.title.y    = element_text(face = "plain", size = 11, colour = "black"),
+    plot.caption    = element_text(size = 8, colour = "black", hjust = 0),
+    legend.position = "right"
+  )
+
+print(p_multi)
+
+# ── LOKASI OUTPUT ─────────────────────────────────────────────
+if (!exists("downloads_path")) {
+  downloads_path <- file.path(path.expand("~"), "Downloads")
+  if (!dir.exists(downloads_path)) downloads_path <- getwd()
+}
+
+# ── FUNGSI SIMPAN AMAN ────────────────────────────────────────
+# Jika file target terkunci (mis. sedang terbuka di Excel) atau
+# "Permission denied", simpan ulang dengan akhiran waktu dan lanjut.
+simpan_aman <- function(path, fungsi_simpan) {
+  ok <- tryCatch({ suppressWarnings(fungsi_simpan(path)); TRUE },
+                 error = function(e) FALSE)
+  if (ok) {
+    cat("Tersimpan:", path, "\n")
+    return(invisible(path))
+  }
+  ext  <- tools::file_ext(path)
+  path2 <- sub(paste0("\\.", ext, "$"),
+               paste0("_", format(Sys.time(), "%H%M%S"), ".", ext), path)
+  ok2 <- tryCatch({ suppressWarnings(fungsi_simpan(path2)); TRUE },
+                  error = function(e) FALSE)
+  if (ok2) {
+    cat("⚠️ File asli terkunci (tutup di Excel). Disimpan sebagai:", path2, "\n")
+    return(invisible(path2))
+  }
+  cat("❌ Gagal menyimpan:", path, "- cek izin folder / ganti downloads_path.\n")
+  invisible(NULL)
+}
+
+# ── SIMPAN GAMBAR ─────────────────────────────────────────────
+simpan_aman(file.path(downloads_path, "EXP_TCGA_CESC_5gen_gabungan.png"),
+            function(f) ggsave(f, plot = p_multi, width = 9, height = 6, dpi = 300))
+
+# ── SIMPAN EXCEL LENGKAP ──────────────────────────────────────
+info_gen <- data.frame(Gen = gen_ada,
+                       Baris_expr_matrix = unname(baris_gen),
+                       stringsAsFactors = FALSE)
+
+metode <- data.frame(Keterangan = c(
+  "Dataset: TCGA-CESC",
+  paste0("Sampel: Normal (Solid Tissue Normal) n = ", n_table["Normal"],
+         "; Tumor (Primary Tumor) n = ", n_table["Tumor"]),
+  paste0("Nilai ekspresi: ", ifelse(maks > 50, "log2(x+1) dari nilai asli", "sudah skala log (tidak ditransformasi)")),
+  "Mean dan median dihitung dari nilai ekspresi pada skala yang sama dengan plot",
+  "Uji: Wilcoxon rank-sum, dua sisi",
+  paste0("Koreksi multiple testing atas ", n_uji, " gen: Benjamini-Hochberg (FDR) dan Bonferroni"),
+  "Signif_BH: **** p<0.0001, *** p<0.001, ** p<0.01, * p<0.05, ns tidak signifikan (berdasarkan p_BH)"
+), stringsAsFactors = FALSE)
+
+wb <- createWorkbook()
+hs <- createStyle(textDecoration = "bold", fgFill = "#1F3864", fontColour = "#FFFFFF",
+                  halign = "center", border = "TopBottomLeftRight")
+ang <- createStyle(numFmt = "0.000")
+sci <- createStyle(numFmt = "0.00E+00")
+
+# Statistik (kolom 2-6 = mean/median/selisih; kolom 7-9 = p-value)
+addWorksheet(wb, "Statistik")
+writeData(wb, "Statistik", tabel_stat, headerStyle = hs)
+addStyle(wb, "Statistik", ang, rows = 2:(nrow(tabel_stat) + 1), cols = 2:6, gridExpand = TRUE)
+addStyle(wb, "Statistik", sci, rows = 2:(nrow(tabel_stat) + 1), cols = 7:9, gridExpand = TRUE)
+setColWidths(wb, "Statistik", cols = 1:ncol(tabel_stat), widths = 16)
+freezePane(wb, "Statistik", firstRow = TRUE)
+
+# Ekspresi per sampel
+sheet_data <- function(nama, df, fmt) {
+  addWorksheet(wb, nama)
+  writeData(wb, nama, df, headerStyle = hs)
+  addStyle(wb, nama, fmt, rows = 2:(nrow(df) + 1), cols = 4:(3 + length(gen_ada)),
+           gridExpand = TRUE)
+  setColWidths(wb, nama, cols = 1, widths = 32)
+  setColWidths(wb, nama, cols = 2:(3 + length(gen_ada)), widths = 16)
+  freezePane(wb, nama, firstActiveRow = 2, firstActiveCol = 2)
+}
+df_log <- tcga_all[, c("sample_id", "sample_type", "group_expr", gen_ada)]
+df_log$group_expr <- as.character(df_log$group_expr)
+df_asli <- asli_all[, c("sample_id", "sample_type", gen_ada)]
+df_asli <- cbind(df_asli[, 1:2], group_expr = as.character(tcga_all$group_expr), df_asli[, gen_ada, drop = FALSE])
+
+sheet_data("log2_TPM",   df_log,  ang)
+sheet_data("Nilai_asli", df_asli, createStyle(numFmt = "0.00"))
+
+addWorksheet(wb, "Info_Gen");  writeData(wb, "Info_Gen", info_gen, headerStyle = hs)
+setColWidths(wb, "Info_Gen", cols = 1:2, widths = c(14, 30))
+addWorksheet(wb, "Metode");    writeData(wb, "Metode", metode, headerStyle = hs)
+setColWidths(wb, "Metode", cols = 1, widths = 110)
+
+simpan_aman(file.path(downloads_path, "Ekspresi_5_Gen_TCGA_CESC.xlsx"),
+            function(f) saveWorkbook(wb, f, overwrite = TRUE))
+
+# ── SIMPAN CSV STATISTIK ──────────────────────────────────────
+simpan_aman(file.path(downloads_path, "Statistik_5gen_TCGA_CESC.csv"),
+            function(f) write.csv(tabel_stat, f, row.names = FALSE))
+
+cat("\nSelesai. Folder output:", downloads_path, "\n")
