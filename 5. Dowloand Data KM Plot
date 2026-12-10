@@ -1,0 +1,205 @@
+# ============================================================
+# EXPORT DATA SURVIVAL TCGA-CESC (5 GEN) + MULTIPLE TESTING
+# ============================================================
+library(SummarizedExperiment)
+library(survival)
+library(openxlsx)
+library(dplyr)
+
+# ── LOKASI & MUAT DATA ───────────────────────────────────────
+if (!exists("downloads_path")) {
+  downloads_path <- file.path(Sys.getenv("USERPROFILE"), "Downloads")
+  if (!dir.exists(downloads_path)) {
+    downloads_path <- file.path(Sys.getenv("HOME"), "Downloads")
+  }
+}
+
+if (!exists("cesc_raw")) {
+  cesc_raw <- readRDS(file.path(downloads_path, "cesc_raw.rds"))
+}
+
+# ── GEN TARGET ───────────────────────────────────────────────
+gene_targets <- c("AKT1", "EGFR", "CDK1", "CHEK1", "CCNA2")   # <-- tambah/ubah di sini
+
+gene_info <- as.data.frame(rowData(cesc_raw))
+gene_rows <- match(gene_targets, gene_info$gene_name)
+if (any(is.na(gene_rows))) {
+  stop("Gen tidak ditemukan: ", paste(gene_targets[is.na(gene_rows)], collapse = ", "))
+}
+
+# ── BANGUN DATA SURVIVAL ─────────────────────────────────────
+meta <- as.data.frame(colData(cesc_raw))
+tpm  <- assay(cesc_raw, "tpm_unstrand")[gene_rows, , drop = FALSE]
+expr <- as.data.frame(t(log2(tpm + 1)))
+colnames(expr) <- paste0(gene_targets, "_expr")
+
+ambil <- function(k) if (k %in% names(meta)) meta[[k]] else rep(NA, nrow(meta))
+
+surv_all <- data.frame(
+  sample_id   = colnames(cesc_raw),
+  patient_id  = substr(colnames(cesc_raw), 1, 12),
+  sample_type = meta$sample_type,
+  age         = ambil("age_at_index"),
+  figo_stage  = ambil("figo_stage"),
+  ajcc_stage  = ambil("ajcc_pathologic_stage"),
+  time_days   = ifelse(is.na(meta$days_to_death),
+                       meta$days_to_last_follow_up,
+                       meta$days_to_death),
+  status      = ifelse(meta$vital_status == "Dead", 1, 0),
+  stringsAsFactors = FALSE
+)
+surv_all <- cbind(surv_all, expr)
+
+# Primary Tumor, satu baris per pasien, waktu valid
+surv_data <- surv_all %>%
+  dplyr::filter(sample_type == "Primary Tumor") %>%
+  dplyr::arrange(patient_id, sample_id) %>%
+  dplyr::distinct(patient_id, .keep_all = TRUE) %>%
+  dplyr::filter(!is.na(time_days), time_days > 0, !is.na(status)) %>%
+  dplyr::mutate(time_months  = round(time_days / 30.4375, 2),
+                status_label = ifelse(status == 1, "Dead", "Alive"))
+
+rownames(surv_data) <- NULL
+cat("Jumlah pasien untuk survival:", nrow(surv_data), "\n")
+
+# ── GRUP HIGH / LOW (cutoff median) ──────────────────────────
+grup_df <- surv_data %>%
+  dplyr::select(patient_id, sample_id, time_days, time_months, status, status_label)
+
+for (g in gene_targets) {
+  v <- surv_data[[paste0(g, "_expr")]]
+  grup_df[[paste0(g, "_group")]] <- ifelse(v > median(v), "High", "Low")
+}
+
+# ── RINGKASAN SURVIVAL PER GEN ───────────────────────────────
+ringkasan <- do.call(rbind, lapply(gene_targets, function(g) {
+  v   <- surv_data[[paste0(g, "_expr")]]
+  grp <- factor(ifelse(v > median(v), "High", "Low"), levels = c("Low", "High"))
+  d   <- data.frame(time = surv_data$time_days, status = surv_data$status,
+                    grp = grp, expr = v)
+
+  # Log-rank
+  sd_fit <- survdiff(Surv(time, status) ~ grp, data = d)
+  p_lr   <- 1 - pchisq(sd_fit$chisq, df = 1)
+
+  # Cox: High vs Low
+  cx  <- summary(coxph(Surv(time, status) ~ grp, data = d))
+  hr  <- cx$conf.int["grpHigh", c("exp(coef)", "lower .95", "upper .95")]
+  p_c <- cx$coefficients["grpHigh", "Pr(>|z|)"]
+
+  # Cox: ekspresi kontinu
+  cx2  <- summary(coxph(Surv(time, status) ~ expr, data = d))
+  hr2  <- cx2$conf.int["expr", c("exp(coef)", "lower .95", "upper .95")]
+  p_c2 <- cx2$coefficients["expr", "Pr(>|z|)"]
+
+  data.frame(
+    Gen              = g,
+    Cutoff_median    = round(median(v), 3),
+    n_Low            = sum(grp == "Low"),
+    n_High           = sum(grp == "High"),
+    Event_Low        = sum(d$status[grp == "Low"]),
+    Event_High       = sum(d$status[grp == "High"]),
+    LogRank_p        = p_lr,
+    HR_High_vs_Low   = round(hr[1], 3),
+    HR_CI95          = paste0(round(hr[2], 3), " - ", round(hr[3], 3)),
+    Cox_p_grup       = p_c,
+    HR_kontinu       = round(hr2[1], 3),
+    HR_kontinu_CI95  = paste0(round(hr2[2], 3), " - ", round(hr2[3], 3)),
+    Cox_p_kontinu    = p_c2,
+    stringsAsFactors = FALSE
+  )
+}))
+rownames(ringkasan) <- NULL
+
+# ── MULTIPLE TESTING (kolom tambahan di sebelah kanan) ───────
+# Dihitung dari p-value mentah (belum dibulatkan), lalu dibulatkan 3 angka penting.
+bintang <- function(p) {
+  ifelse(is.na(p), "NA",
+  ifelse(p < 0.0001, "****",
+  ifelse(p < 0.001,  "***",
+  ifelse(p < 0.01,   "**",
+  ifelse(p < 0.05,   "*", "ns")))))
+}
+
+n_uji <- sum(!is.na(ringkasan$LogRank_p))
+cat("Jumlah uji yang dikoreksi:", n_uji, "gen\n")
+
+ringkasan$LogRank_p_BH         <- p.adjust(ringkasan$LogRank_p, method = "BH")
+ringkasan$LogRank_p_Bonferroni <- p.adjust(ringkasan$LogRank_p, method = "bonferroni")
+ringkasan$Signif_BH            <- bintang(ringkasan$LogRank_p_BH)
+ringkasan$Cox_p_grup_BH        <- p.adjust(ringkasan$Cox_p_grup, method = "BH")
+ringkasan$Cox_p_kontinu_BH     <- p.adjust(ringkasan$Cox_p_kontinu, method = "BH")
+
+kol_p <- c("LogRank_p", "Cox_p_grup", "Cox_p_kontinu",
+           "LogRank_p_BH", "LogRank_p_Bonferroni",
+           "Cox_p_grup_BH", "Cox_p_kontinu_BH")
+ringkasan[, kol_p] <- lapply(ringkasan[, kol_p], signif, digits = 3)
+
+# urutan kolom: kolom asli tetap di kiri, multiple testing di kanan
+ringkasan <- ringkasan[, c("Gen", "Cutoff_median", "n_Low", "n_High",
+                           "Event_Low", "Event_High",
+                           "LogRank_p", "HR_High_vs_Low", "HR_CI95", "Cox_p_grup",
+                           "HR_kontinu", "HR_kontinu_CI95", "Cox_p_kontinu",
+                           "LogRank_p_BH", "LogRank_p_Bonferroni", "Signif_BH",
+                           "Cox_p_grup_BH", "Cox_p_kontinu_BH")]
+
+# ── FUNGSI SIMPAN AMAN ───────────────────────────────────────
+# Jika file terkunci (mis. sedang terbuka di Excel), simpan dengan akhiran waktu.
+simpan_aman <- function(path, fungsi_simpan) {
+  ok <- tryCatch({ suppressWarnings(fungsi_simpan(path)); TRUE },
+                 error = function(e) FALSE)
+  if (ok) return(invisible(path))
+  ext   <- tools::file_ext(path)
+  path2 <- sub(paste0("\\.", ext, "$"),
+               paste0("_", format(Sys.time(), "%H%M%S"), ".", ext), path)
+  ok2 <- tryCatch({ suppressWarnings(fungsi_simpan(path2)); TRUE },
+                  error = function(e) FALSE)
+  if (ok2) {
+    cat("⚠️ File asli terkunci (tutup di Excel). Disimpan sebagai:", path2, "\n")
+    return(invisible(path2))
+  }
+  cat("❌ Gagal menyimpan:", path, "\n")
+  invisible(NULL)
+}
+
+# ── TULIS KE EXCEL ───────────────────────────────────────────
+wb <- createWorkbook()
+
+tambah_sheet <- function(nama, df) {
+  addWorksheet(wb, nama)
+  writeData(wb, nama, df)
+  addStyle(wb, nama,
+           createStyle(fontColour = "white", fgFill = "#2E75B6",
+                       textDecoration = "bold", halign = "center"),
+           rows = 1, cols = seq_len(ncol(df)), gridExpand = TRUE)
+  setColWidths(wb, nama, cols = seq_len(ncol(df)), widths = "auto")
+  freezePane(wb, nama, firstRow = TRUE)
+}
+
+tambah_sheet("Data_Survival",      surv_data)
+tambah_sheet("Grup_High_Low",      grup_df)
+tambah_sheet("Ringkasan_Survival", ringkasan)
+
+# kolom multiple testing diberi warna header berbeda agar mudah dibedakan
+kol_mt <- match(c("LogRank_p_BH", "LogRank_p_Bonferroni", "Signif_BH",
+                  "Cox_p_grup_BH", "Cox_p_kontinu_BH"), names(ringkasan))
+addStyle(wb, "Ringkasan_Survival",
+         createStyle(fontColour = "white", fgFill = "#C55A11",
+                     textDecoration = "bold", halign = "center"),
+         rows = 1, cols = kol_mt, gridExpand = TRUE)
+
+# catatan metode di bawah tabel
+cat_row <- nrow(ringkasan) + 3
+writeData(wb, "Ringkasan_Survival", x = c(
+  paste0("Catatan: koreksi multiple testing atas ", n_uji,
+         " gen (Benjamini-Hochberg FDR dan Bonferroni)."),
+  "Signif_BH berdasarkan LogRank_p_BH: **** p<0.0001, *** p<0.001, ** p<0.01, * p<0.05, ns tidak signifikan.",
+  "Grup High/Low = cutoff median ekspresi (log2 TPM+1); satu sampel Primary Tumor per pasien."
+), startCol = 1, startRow = cat_row)
+
+out_file <- file.path(downloads_path, "Data_Survival_5_Gen_TCGA_CESC.xlsx")
+out_file <- simpan_aman(out_file, function(f) saveWorkbook(wb, f, overwrite = TRUE))
+
+cat("Selesai! File tersimpan di:", out_file, "\n")
+print(ringkasan[, c("Gen", "LogRank_p", "LogRank_p_BH", "LogRank_p_Bonferroni",
+                    "Signif_BH", "HR_High_vs_Low", "HR_CI95")])
