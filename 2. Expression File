@@ -1,13 +1,34 @@
+library(SummarizedExperiment)
 library(ggplot2)
 library(ggpubr)
 library(org.Hs.eg.db)
 
-# Prasyarat: cesc_raw dan expr_matrix (SEMUA sampel, belum difilter)
-# sudah ada di environment.
+# ── FOLDER DATA ───────────────────────────────────────────────
+downloads_path <- "C:/Users/user/Downloads"
+stopifnot(dir.exists(downloads_path))
+
+# ── MUAT cesc_raw & expr_matrix JIKA BELUM ADA DI ENVIRONMENT ─
+if (!exists("cesc_raw")) {
+  f <- file.path(downloads_path, "cesc_raw.rds")
+  if (file.exists(f)) {
+    cesc_raw <- readRDS(f)
+  } else {
+    stop("cesc_raw.rds tidak ada di ", downloads_path,
+         ". Download dulu data TCGA-CESC (GDCquery, GDCdownload, GDCprepare) lalu saveRDS(cesc_raw, ...).")
+  }
+}
+if (!exists("expr_matrix")) {
+  f <- file.path(downloads_path, "expr_matrix.rds")
+  if (file.exists(f)) {
+    expr_matrix <- readRDS(f)
+  } else {
+    expr_matrix <- assay(cesc_raw)   # semua sampel, belum difilter
+  }
+}
 stopifnot(exists("cesc_raw"), exists("expr_matrix"))
 
 # ── GEN TARGET ────────────────────────────────────────────────
-gene_targets <- c("AKT1", "EGFR", "CDK1", "CHEK1", "CCNA2")
+gene_targets <- c("EGFR", "MAPK1", "SRC", "JAK1")   # <-- GANTI DI SINI
 
 # ── DATA: bangun dari cesc_raw + expr_matrix ──────────────────
 meta <- as.data.frame(SummarizedExperiment::colData(cesc_raw))
@@ -184,13 +205,8 @@ p_multi <- ggplot(data_long, aes(x = gene, y = expr, fill = group_expr)) +
 print(p_multi)
 
 # ── SIMPAN ────────────────────────────────────────────────────
-if (!exists("downloads_path")) {
-  downloads_path <- file.path(path.expand("~"), "Downloads")
-  if (!dir.exists(downloads_path)) downloads_path <- getwd()
-}
-
-ggsave(file.path(downloads_path, "EXP_TCGA_CESC_5gen_gabungan.png"),
+ggsave(file.path(downloads_path, "EXP_TCGA_CESC_4gen_gabungan.png"),
        plot = p_multi, width = 9, height = 6, dpi = 300)
-write.csv(tabel_out, file.path(downloads_path, "Statistik_5gen_TCGA_CESC.csv"),
+write.csv(tabel_out, file.path(downloads_path, "Statistik_4gen_TCGA_CESC.csv"),
           row.names = FALSE)
 cat("Tersimpan di:", downloads_path, "\n")
