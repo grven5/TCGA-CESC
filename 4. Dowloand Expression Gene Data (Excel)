@@ -8,7 +8,7 @@ library(openxlsx)   # install.packages("openxlsx") jika belum ada
 stopifnot(exists("cesc_raw"), exists("expr_matrix"))
 
 # ── GEN TARGET ────────────────────────────────────────────────
-gene_targets <- c("AKT1", "EGFR", "CDK1", "CHEK1", "CCNA2")
+gene_targets <- c("EGFR", "MAPK1", "SRC", "JAK2")
 
 # ── DATA: bangun dari cesc_raw + expr_matrix ──────────────────
 meta <- as.data.frame(SummarizedExperiment::colData(cesc_raw))
@@ -229,7 +229,7 @@ simpan_aman <- function(path, fungsi_simpan) {
 }
 
 # ── SIMPAN GAMBAR ─────────────────────────────────────────────
-simpan_aman(file.path(downloads_path, "EXP_TCGA_CESC_5gen_gabungan.png"),
+simpan_aman(file.path(downloads_path, "EXP_TCGA_CESC_4gen_gabungan.png"),
             function(f) ggsave(f, plot = p_multi, width = 9, height = 6, dpi = 300))
 
 # ── SIMPAN EXCEL LENGKAP ──────────────────────────────────────
@@ -285,11 +285,11 @@ setColWidths(wb, "Info_Gen", cols = 1:2, widths = c(14, 30))
 addWorksheet(wb, "Metode");    writeData(wb, "Metode", metode, headerStyle = hs)
 setColWidths(wb, "Metode", cols = 1, widths = 110)
 
-simpan_aman(file.path(downloads_path, "Ekspresi_5_Gen_TCGA_CESC.xlsx"),
+simpan_aman(file.path(downloads_path, "Ekspresi_4_Gen_TCGA_CESC.xlsx"),
             function(f) saveWorkbook(wb, f, overwrite = TRUE))
 
 # ── SIMPAN CSV STATISTIK ──────────────────────────────────────
-simpan_aman(file.path(downloads_path, "Statistik_5gen_TCGA_CESC.csv"),
+simpan_aman(file.path(downloads_path, "Statistik_4gen_TCGA_CESC.csv"),
             function(f) write.csv(tabel_stat, f, row.names = FALSE))
 
 cat("\nSelesai. Folder output:", downloads_path, "\n")
