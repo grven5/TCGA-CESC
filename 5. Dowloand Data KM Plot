@@ -1,5 +1,5 @@
 # ============================================================
-# EXPORT DATA SURVIVAL TCGA-CESC (5 GEN) + MULTIPLE TESTING
+# EXPORT DATA SURVIVAL TCGA-CESC (4 GEN) + MULTIPLE TESTING
 # ============================================================
 library(SummarizedExperiment)
 library(survival)
@@ -19,7 +19,7 @@ if (!exists("cesc_raw")) {
 }
 
 # ── GEN TARGET ───────────────────────────────────────────────
-gene_targets <- c("AKT1", "EGFR", "CDK1", "CHEK1", "CCNA2")   # <-- tambah/ubah di sini
+gene_targets <- c("EGFR", "MAPK1", "SRC", "JAK2")   # <-- tambah/ubah di sini
 
 gene_info <- as.data.frame(rowData(cesc_raw))
 gene_rows <- match(gene_targets, gene_info$gene_name)
@@ -197,7 +197,7 @@ writeData(wb, "Ringkasan_Survival", x = c(
   "Grup High/Low = cutoff median ekspresi (log2 TPM+1); satu sampel Primary Tumor per pasien."
 ), startCol = 1, startRow = cat_row)
 
-out_file <- file.path(downloads_path, "Data_Survival_5_Gen_TCGA_CESC.xlsx")
+out_file <- file.path(downloads_path, "Data_Survival_4_Gen_TCGA_CESC.xlsx")
 out_file <- simpan_aman(out_file, function(f) saveWorkbook(wb, f, overwrite = TRUE))
 
 cat("Selesai! File tersimpan di:", out_file, "\n")
